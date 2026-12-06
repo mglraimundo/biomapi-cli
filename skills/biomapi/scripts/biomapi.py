@@ -7,8 +7,8 @@ results via BiomPIN secure sharing codes. Also works through Claude Code and
 Codex plugin marketplaces.
 
 Usage:
-    biomapi.py configure [--key <key>] [--gemini-key <key>] [--url <url>] [--escrs-url <url>] [--show] [--clear]
-    biomapi.py process <file_path> [<file_path2> ...] [--service-tier standard|slow] [--no-pin] [--key <key>] [--gemini-key <key>] [--escrs-url <url>]
+    biomapi.py configure [--key <key>] [--openrouter-key <key>] [--url <url>] [--escrs-url <url>] [--show] [--clear]
+    biomapi.py process <file_path> [<file_path2> ...] [--no-pin] [--key <key>] [--openrouter-key <key>] [--escrs-url <url>]
     biomapi.py retrieve <biompin_code_or_url>
     biomapi.py export <file.json> [<file2.json> ...] [--output <dir>]
     biomapi.py usage
@@ -27,11 +27,11 @@ Stdout (export):
 
 Environment:
     BIOMAPI_KEY      - Optional API key for higher rate limits
-    GEMINI_API_KEY   - Optional: your own Gemini key (BYOK, uses biomai_byok limits)
+    OPENROUTER_API_KEY   - Optional: your own OpenRouter key (BYOK, uses biomai_byok limits)
     ESCRS_IOL_CALCULATOR_URL - Optional: calculator base URL for generated links
 
 Config file (~/.config/biomapi/config):
-    Simple KEY=VALUE format. Keys: BIOMAPI_KEY, GEMINI_API_KEY, BIOMAPI_URL, ESCRS_IOL_CALCULATOR_URL
+    Simple KEY=VALUE format. Keys: BIOMAPI_KEY, OPENROUTER_API_KEY, BIOMAPI_URL, ESCRS_IOL_CALCULATOR_URL
     Priority: CLI flags > environment variables > config file
     Run `biomapi.py configure` to set up the config file interactively.
 """
@@ -40,14 +40,17 @@ import base64
 import binascii
 import getpass
 import json
+import math
 import os
 import re
 import sys
 import tempfile
+import time
 import uuid
 import warnings
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import date
+from typing import NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import (
     parse_qs,
@@ -72,6 +75,8 @@ if sys.version_info < MIN_PYTHON:
 
 
 MAX_CONCURRENT_FILES = 4
+MAX_ADMISSION_WAIT_SECONDS = 300
+DEFAULT_ADMISSION_RETRY_SECONDS = 5
 SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".json"}
 
 
@@ -132,7 +137,7 @@ except OSError as e:
     print(json.dumps({"error": True, "detail": f"Could not read config file: {e}"}))
     raise SystemExit(1) from None
 API_KEY = os.environ.get("BIOMAPI_KEY") or _config.get("BIOMAPI_KEY", "")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY") or _config.get("GEMINI_API_KEY", "")
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY") or _config.get("OPENROUTER_API_KEY", "")
 BASE_URL = os.environ.get("BIOMAPI_URL") or _config.get("BIOMAPI_URL", "https://biomapi.com")
 ESCRS_IOL_CALCULATOR_URL = (
     os.environ.get("ESCRS_IOL_CALCULATOR_URL")
@@ -277,7 +282,7 @@ def _compact_summary(result: dict, saved_path: str, biompin_fallback: str | None
     return summary
 
 
-def _build_multipart(file_path: str, generate_pin: bool, service_tier: str) -> tuple[bytes, str]:
+def _build_multipart(file_path: str, generate_pin: bool) -> tuple[bytes, str]:
     """Build a multipart/form-data body using only stdlib."""
     boundary = f"----BiomAPI{uuid.uuid4().hex}"
     filename = os.path.basename(file_path)
@@ -306,15 +311,10 @@ def _build_multipart(file_path: str, generate_pin: bool, service_tier: str) -> t
         f'Content-Disposition: form-data; name="biompin"\r\n\r\n'
         f"{'true' if generate_pin else 'false'}\r\n"
     ).encode()
-    service_tier_part = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="service_tier"\r\n\r\n'
-        f"{service_tier}\r\n"
-    ).encode()
     closing_boundary = f"--{boundary}--\r\n".encode()
 
     return (
-        b"".join((file_header, file_data, b"\r\n", biompin_part, service_tier_part, closing_boundary)),
+        b"".join((file_header, file_data, b"\r\n", biompin_part, closing_boundary)),
         f"multipart/form-data; boundary={boundary}",
     )
 
@@ -331,8 +331,8 @@ def _request(
     headers = {"X-BiomAPI-Integrator-ID": "biomapi.cli"}
     if API_KEY:
         headers["Authorization"] = f"Bearer {API_KEY}"
-    if GEMINI_API_KEY:
-        headers["X-Gemini-API-Key"] = GEMINI_API_KEY
+    if OPENROUTER_API_KEY:
+        headers["X-OpenRouter-API-Key"] = OPENROUTER_API_KEY
     if content_type:
         headers["Content-Type"] = content_type
 
@@ -350,11 +350,15 @@ def _request(
             return parsed
     except HTTPError as e:
         error_body = e.read().decode("utf-8", errors="replace")
+        diagnostics = {}
         try:
             error_json = json.loads(error_body)
             error = error_json.get("error")
             if isinstance(error, dict):
                 detail = error.get("message") or error_json.get("detail", error_body)
+                for field in ("code", "request_id"):
+                    if isinstance(error.get(field), str):
+                        diagnostics[field] = error[field]
             elif isinstance(error, str):
                 detail = error
             else:
@@ -363,7 +367,9 @@ def _request(
                 detail = json.dumps(detail, separators=(",", ":"))
         except (json.JSONDecodeError, AttributeError):
             detail = error_body
-        return {"error": True, "status": e.code, "detail": detail}
+        if retry_after := e.headers.get("Retry-After"):
+            diagnostics["retry_after"] = retry_after
+        return {"error": True, "status": e.code, "detail": detail, **diagnostics}
     except (UnicodeDecodeError, json.JSONDecodeError):
         return {"error": True, "detail": "Invalid response from BiomAPI: expected a UTF-8 JSON object."}
     except URLError as e:
@@ -433,7 +439,7 @@ def _save_result(result: dict, source_path: str) -> str:
     raise OSError("Could not save result JSON (" + "; ".join(errors) + ")")
 
 
-def _process_one(file_path: str, generate_pin: bool, service_tier: str) -> dict:
+def _process_one(file_path: str, generate_pin: bool) -> dict:
     """Validate and upload a single biometry file.
 
     Returns a compact summary dict (not the full API response) so the LLM
@@ -453,7 +459,7 @@ def _process_one(file_path: str, generate_pin: bool, service_tier: str) -> dict:
         }
 
     try:
-        body, content_type = _build_multipart(file_path, generate_pin, service_tier)
+        body, content_type = _build_multipart(file_path, generate_pin)
     except OSError as e:
         return {"error": True, "file": file_path, "detail": f"Could not read file: {e}"}
     result = _request(
@@ -461,11 +467,11 @@ def _process_one(file_path: str, generate_pin: bool, service_tier: str) -> dict:
         f"{BASE_URL.rstrip('/')}/api/v1/biom/process",
         body=body,
         content_type=content_type,
-        timeout_seconds=None,
+        timeout_seconds=120,
     )
 
     if result.get("error"):
-        return result
+        return {**result, "file": file_path}
 
     # Save full response to disk before returning — metadata is preserved here
     try:
@@ -476,51 +482,55 @@ def _process_one(file_path: str, generate_pin: bool, service_tier: str) -> dict:
     return _compact_summary(result, saved_path)
 
 
-def cmd_configure(args: list[str]) -> None:
+_GEMINI_MIGRATION = (
+    "GEMINI_API_KEY is retired. Unset it in the environment and use "
+    "'configure --clear-gemini-key' to remove a saved copy. "
+    "Set an OpenRouter key for BYOK or leave BYOK unset to use managed processing."
+)
+
+_SETTINGS_OPTIONS = {
+    "--key": "BIOMAPI_KEY",
+    "--openrouter-key": "OPENROUTER_API_KEY",
+    "--escrs-url": "ESCRS_IOL_CALCULATOR_URL",
+    "--url": "BIOMAPI_URL",
+}
+_CLEAR_OPTIONS = {
+    "--clear-key": "BIOMAPI_KEY",
+    "--clear-openrouter-key": "OPENROUTER_API_KEY",
+    "--clear-gemini-key": "GEMINI_API_KEY",
+}
+
+
+def _cli_error(message: str) -> NoReturn:
+    print(f"Error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _validate_key(value: str) -> None:
+    if value.strip().startswith("AIza"):
+        _cli_error("Google API keys are retired. Use the appropriate BiomAPI or OpenRouter key.")
+    if value and (not value.isascii() or not value.isprintable() or " " in value):
+        _cli_error("The API key contains invalid characters. Check the configured value.")
+
+
+def cmd_configure(options: dict[str, str]) -> None:
     """Set up API keys in the config file. Works on Windows, macOS, and Linux."""
-    show = "--show" in args
-    clear = "--clear" in args
-    clear_key = "--clear-key" in args
-    clear_gemini_key = "--clear-gemini-key" in args
-
-    key_value = None
-    gemini_key_value = None
-    url_value = None
-    escrs_url_value = None
-
-    i = 0
-    while i < len(args):
-        if args[i] == "--key" and i + 1 < len(args):
-            key_value = args[i + 1]
-            i += 2
-        elif args[i] == "--gemini-key" and i + 1 < len(args):
-            gemini_key_value = args[i + 1]
-            i += 2
-        elif args[i] == "--url" and i + 1 < len(args):
-            url_value = args[i + 1]
-            i += 2
-        elif args[i] == "--escrs-url" and i + 1 < len(args):
-            escrs_url_value = args[i + 1]
-            i += 2
-        else:
-            i += 1
-
     path = _config_path()
 
-    if show:
+    if "--show" in options:
         cfg = _load_config()
         print(f"Config file: {path}", file=sys.stderr)
         print(f"File exists: {'yes' if os.path.isfile(path) else 'no'}", file=sys.stderr)
         print(file=sys.stderr)
         for name, default in [
             ("BIOMAPI_KEY", None),
-            ("GEMINI_API_KEY", None),
+            ("OPENROUTER_API_KEY", None),
             ("BIOMAPI_URL", "https://biomapi.com"),
             ("ESCRS_IOL_CALCULATOR_URL", "https://iolcalculator.escrs.org"),
         ]:
             env_val = os.environ.get(name)
             cfg_val = cfg.get(name)
-            is_key = name in {"BIOMAPI_KEY", "GEMINI_API_KEY"}
+            is_key = name in {"BIOMAPI_KEY", "OPENROUTER_API_KEY"}
             if env_val:
                 display = "(configured)" if is_key else env_val
                 print(f"  {name} = {display} (from environment)", file=sys.stderr)
@@ -531,9 +541,11 @@ def cmd_configure(args: list[str]) -> None:
                 print(f"  {name} = {default} (default)", file=sys.stderr)
             else:
                 print(f"  {name} = (not set)", file=sys.stderr)
+        if os.environ.get("GEMINI_API_KEY") or cfg.get("GEMINI_API_KEY"):
+            print(_GEMINI_MIGRATION, file=sys.stderr)
         return
 
-    if clear:
+    if "--clear" in options:
         try:
             os.remove(path)
             print(f"Removed {path}", file=sys.stderr)
@@ -544,15 +556,13 @@ def cmd_configure(args: list[str]) -> None:
             sys.exit(1)
         return
 
-    if clear_key or clear_gemini_key:
+    if options.keys() & _CLEAR_OPTIONS.keys():
         cfg = _load_config()
         removed = []
-        if clear_key and "BIOMAPI_KEY" in cfg:
-            del cfg["BIOMAPI_KEY"]
-            removed.append("BIOMAPI_KEY")
-        if clear_gemini_key and "GEMINI_API_KEY" in cfg:
-            del cfg["GEMINI_API_KEY"]
-            removed.append("GEMINI_API_KEY")
+        for option, name in _CLEAR_OPTIONS.items():
+            if option in options and name in cfg:
+                del cfg[name]
+                removed.append(name)
         if removed:
             if cfg:
                 try:
@@ -573,17 +583,10 @@ def cmd_configure(args: list[str]) -> None:
             print("Nothing to remove.", file=sys.stderr)
         return
 
-    # Flag-based (non-interactive): at least one value flag provided
-    if key_value is not None or gemini_key_value is not None or url_value is not None or escrs_url_value is not None:
+    if options:
         cfg = _load_config()
-        if key_value is not None:
-            cfg["BIOMAPI_KEY"] = key_value
-        if gemini_key_value is not None:
-            cfg["GEMINI_API_KEY"] = gemini_key_value
-        if url_value is not None:
-            cfg["BIOMAPI_URL"] = url_value
-        if escrs_url_value is not None:
-            cfg["ESCRS_IOL_CALCULATOR_URL"] = escrs_url_value
+        for option, value in options.items():
+            cfg[_SETTINGS_OPTIONS[option]] = value
         try:
             saved = _save_config(cfg)
         except OSError as e:
@@ -612,7 +615,7 @@ def cmd_configure(args: list[str]) -> None:
 
     for name, label in [
         ("BIOMAPI_KEY", "BiomAPI key (higher service limits)"),
-        ("GEMINI_API_KEY", "Gemini key (use your own Google quota)"),
+        ("OPENROUTER_API_KEY", "OpenRouter key (use your own OpenRouter credits)"),
     ]:
         current = cfg.get(name, "")
         if current:
@@ -632,9 +635,10 @@ def cmd_configure(args: list[str]) -> None:
             print("\nCancelled. Saved settings were not changed.", file=sys.stderr)
             return
         if val:
+            _validate_key(val)
             cfg[name] = val
 
-    if not cfg.get("BIOMAPI_KEY") and not cfg.get("GEMINI_API_KEY"):
+    if not cfg.get("BIOMAPI_KEY") and not cfg.get("OPENROUTER_API_KEY"):
         print("\nNo keys configured. Skipping save.", file=sys.stderr)
         return
 
@@ -649,32 +653,88 @@ def cmd_configure(args: list[str]) -> None:
 def cmd_process(
     file_paths: list[str],
     generate_pin: bool = True,
-    service_tier: str = "standard",
 ) -> None:
-    """Upload one or more biometry files for AI extraction, concurrently."""
-    if len(file_paths) == 1:
-        result = _process_one(file_paths[0], generate_pin, service_tier)
-        print(json.dumps(result))
-        if result.get("error"):
-            sys.exit(1)
+    """Coordinate uploads, retrying only explicit, uncharged admission rejections."""
+    if not file_paths:
         return
 
     results = [None] * len(file_paths)
+    pending = list(range(len(file_paths)))
+    is_json = [os.path.splitext(path)[1].lower() == ".json" for path in file_paths]
+    admission = {}
+    resume_at = 0.0
+    ai_limit = MAX_CONCURRENT_FILES
+
+    def finish(index, result):
+        results[index] = result
+        admission.pop(index, None)
+        completed = sum(result is not None for result in results)
+        print(f"Completed {completed}/{len(file_paths)} files.", file=sys.stderr)
+
     with ThreadPoolExecutor(max_workers=min(len(file_paths), MAX_CONCURRENT_FILES)) as executor:
-        futures = {
-            executor.submit(_process_one, fp, generate_pin, service_tier): i
-            for i, fp in enumerate(file_paths)
-        }
-        for future in as_completed(futures):
-            index = futures[future]
-            try:
-                results[index] = future.result()
-            except Exception as e:
-                results[index] = {
-                    "error": True,
-                    "file": os.path.abspath(file_paths[index]),
-                    "detail": f"Processing failed locally: {e}",
-                }
+        running = {}
+        while pending or running:
+            now = time.monotonic()
+            for index in pending.copy():
+                if index in admission and now >= admission[index][0]:
+                    _, rejected = admission[index]
+                    finish(index, {**rejected, "detail": (
+                        f"Stopped waiting for processing capacity after {MAX_ADMISSION_WAIT_SECONDS} seconds. "
+                        "This file was not processed or charged; try again later."
+                    )})
+                    pending.remove(index)
+
+            ai_running = sum(not is_json[index] for index in running.values())
+            for index in pending.copy():
+                if len(running) >= MAX_CONCURRENT_FILES:
+                    break
+                if not is_json[index] and (now < resume_at or ai_running >= ai_limit):
+                    continue
+                running[executor.submit(_process_one, file_paths[index], generate_pin)] = index
+                pending.remove(index)
+                ai_running += not is_json[index]
+
+            wake_at = [admission[index][0] for index in pending if index in admission]
+            if (any(not is_json[index] for index in pending)
+                    and ai_running < ai_limit and now < resume_at):
+                wake_at.append(resume_at)
+            timeout = max(0, min(wake_at) - time.monotonic()) if wake_at else None
+            if not running:
+                if pending:
+                    time.sleep(timeout)
+                continue
+            done, _ = wait(running, timeout=timeout, return_when=FIRST_COMPLETED)
+            for future in done:
+                index = running.pop(future)
+                try:
+                    result = future.result()
+                except Exception as e:
+                    result = {
+                        "error": True,
+                        "file": os.path.abspath(file_paths[index]),
+                        "detail": f"Processing failed locally: {e}",
+                    }
+                if (result.get("error") and result.get("status") == 429
+                        and result.get("code") == "biomai_queue_full" and not is_json[index]):
+                    now = time.monotonic()
+                    deadline = admission.get(index, (now + MAX_ADMISSION_WAIT_SECONDS,))[0]
+                    admission[index] = (deadline, result)
+                    try:
+                        delay = float(result.get("retry_after", ""))
+                    except (ValueError, TypeError):
+                        delay = DEFAULT_ADMISSION_RETRY_SECONDS
+                    if not math.isfinite(delay) or delay <= 0:
+                        delay = DEFAULT_ADMISSION_RETRY_SECONDS
+                    resume_at = max(resume_at, now + delay)
+                    ai_limit = max(1, ai_limit // 2)
+                    pending.insert(0, index)
+                    print(
+                        f"Processing is busy; retrying pending uploads in {math.ceil(resume_at - now)}s "
+                        f"with at most {ai_limit} concurrent PDF/image uploads.",
+                        file=sys.stderr,
+                    )
+                else:
+                    finish(index, result)
 
     for result in results:
         print(json.dumps(result))
@@ -764,11 +824,11 @@ def cmd_status() -> None:
 
 
 _HELP = """\
-BiomAPI CLI — zero-dependency Python client for BiomAPI biometry extraction.
+BiomAPI CLI: process biometry reports with Python. No external packages needed.
 
 Usage:
-  biomapi.py configure                     [--key <key>] [--gemini-key <key>] [--url <url>] [--escrs-url <url>] [--show] [--clear]
-  biomapi.py process <file> [<file2> ...]  [--service-tier standard|slow] [--no-pin] [--key <key>] [--gemini-key <key>] [--escrs-url <url>]
+  biomapi.py configure                     [--key <key>] [--openrouter-key <key>] [--url <url>] [--escrs-url <url>] [--show] [--clear]
+  biomapi.py process <file> [<file2> ...]  [--no-pin] [--key <key>] [--openrouter-key <key>] [--escrs-url <url>]
   biomapi.py retrieve <biompin_or_url>     [--key <key>] [--escrs-url <url>]
   biomapi.py export <file.json> [<file2.json> ...] [--output <dir>]
   biomapi.py usage                         [--key <key>]
@@ -781,21 +841,21 @@ Commands:
                Press Enter to keep a saved key or skip an optional key.
                Flags for controlled automation:
                  --key <key>         Set BIOMAPI_KEY
-                 --gemini-key <key>  Set GEMINI_API_KEY
+                 --openrouter-key <key>  Set OPENROUTER_API_KEY
                  --url <url>         Set BIOMAPI_URL (for self-hosted instances)
                  --escrs-url <url>   Set ESCRS_IOL_CALCULATOR_URL
                  --show              Show configuration sources without key values
                  --clear             Remove the config file
                  --clear-key         Remove only BIOMAPI_KEY from config
-                 --clear-gemini-key  Remove only GEMINI_API_KEY from config
+                 --clear-openrouter-key  Remove only OPENROUTER_API_KEY from config
+                 --clear-gemini-key  Remove the retired GEMINI_API_KEY from config
 
   process      Extract biometry from PDF/PNG/JPG/JPEG/JSON.
-               The server enforces its configured per-file upload limit.
+               Each file must fit the server upload limit.
                Saves full JSON response next to each source file.
-               BiomPIN is generated by default; use --no-pin to skip.
-               Standard costs 1 BiomAI credit; Slow costs 0.5 and may take longer.
+               Creates a BiomPIN by default. Use --no-pin to skip sharing.
 
-  retrieve     Fetch previously extracted data using a BiomPIN code.
+  retrieve     Retrieve a saved result with a BiomPIN code.
                Saves full JSON to the current directory.
 
   export       Export saved JSON results to CSV, XLSX, and JSON files via the API.
@@ -803,19 +863,18 @@ Commands:
 
   usage        Show current rate-limit usage for your key or public IP.
 
-  status       Lightweight API status — returns deployment metadata and db_id.
+  status       Show basic API status, deployment metadata, and db_id.
 
 Options:
   --no-pin          Skip BiomPIN generation on process (default: generate)
-  --service-tier    BiomAPI tier for PDF/images: standard (default) or slow
   --key <key>       Override BIOMAPI_KEY (higher daily limits)
-  --gemini-key <k>  Override GEMINI_API_KEY (BYOK — separate biomai_byok bucket)
+  --openrouter-key <k>  Override OPENROUTER_API_KEY (BYOK — separate biomai_byok bucket)
   --escrs-url <url> Override ESCRS_IOL_CALCULATOR_URL for generated links
   -h, --help        Show this help message
 
 Environment variables:
   BIOMAPI_KEY      BiomAPI key for higher rate limits on all endpoints
-  GEMINI_API_KEY   Your own Gemini API key (BYOK — separate biomai_byok bucket)
+  OPENROUTER_API_KEY   Your own OpenRouter API key (BYOK — separate biomai_byok bucket)
   BIOMAPI_URL      API base URL (default: https://biomapi.com)
   ESCRS_IOL_CALCULATOR_URL
                   ESCRS calculator base URL (default: https://iolcalculator.escrs.org)
@@ -830,14 +889,13 @@ Config file (~/.config/biomapi/config):
 Access tiers:
   No key             Deployment-configured public quotas (per IP)
   BIOMAPI_KEY        Custom quota per user
-  GEMINI_API_KEY     biomai_byok bucket (uses your Gemini quota)
+  OPENROUTER_API_KEY     biomai_byok bucket (uses your OpenRouter credits)
 
 Examples:
   python biomapi.py configure                     # interactive setup
   python biomapi.py configure --key biom_abc123   # set key directly
   python biomapi.py configure --show              # view current config
   python biomapi.py process report.pdf
-  python biomapi.py process reports/*.pdf --service-tier slow
   python biomapi.py process *.pdf --no-pin
   python biomapi.py retrieve lunar-rocket-731904
   python biomapi.py export biomapi-*.json --output ./exports
@@ -846,102 +904,96 @@ Examples:
 """
 
 
+def _parse_args(args: list[str]) -> tuple[str, dict[str, str], list[str]]:
+    shared = {"--key", "--openrouter-key", "--escrs-url"}
+    allowed = {
+        "configure": set(_SETTINGS_OPTIONS) | set(_CLEAR_OPTIONS) | {"--clear", "--show"},
+        "process": shared | {"--no-pin"},
+        "retrieve": shared,
+        "export": shared | {"--output"},
+        "usage": shared,
+        "status": shared,
+    }
+    options = {}
+    command = ""
+    operands = []
+    tokens = iter(args)
+    for token in tokens:
+        if token.startswith("-"):
+            option, equals, value = token.partition("=")
+            if option == "--gemini-key":
+                _cli_error("--gemini-key is retired. Use --openrouter-key with an OpenRouter key.")
+            if option == "--service-tier":
+                _cli_error("--service-tier is retired. Each extraction costs one credit.")
+            if option not in (allowed[command] if command else shared):
+                # An unknown token can contain a key, including after an equals sign.
+                _cli_error("Unknown or misplaced option. See biomapi.py --help.")
+            if option in _SETTINGS_OPTIONS or option == "--output":
+                if not equals:
+                    value = next(tokens, "")
+                if not value.strip() or value.startswith("-"):
+                    _cli_error(f"{option} requires a value.")
+                if option in {"--key", "--openrouter-key"}:
+                    _validate_key(value)
+                options[option] = value
+            elif equals:
+                _cli_error(f"{option} does not take a value.")
+            else:
+                options[option] = ""
+        elif not command:
+            if token not in allowed:
+                _cli_error("Unknown command. See biomapi.py --help.")
+            command = token
+        else:
+            if re.fullmatch(r"AIza[A-Za-z0-9_-]+", token):
+                _cli_error("Unexpected Google API key. Use an OpenRouter key for BYOK.")
+            operands.append(token)
+
+    if not command:
+        _cli_error("A command is required. See biomapi.py --help.")
+    if command in {"process", "export"} and not operands:
+        _cli_error(f"{command} requires at least one file.")
+    if command == "retrieve" and len(operands) != 1:
+        _cli_error("retrieve requires exactly one BiomPIN or URL.")
+    if command in {"configure", "usage", "status"} and operands:
+        _cli_error(f"Unexpected argument for {command}. See biomapi.py --help.")
+    if command == "configure":
+        actions = options.keys() - _SETTINGS_OPTIONS.keys()
+        if (actions and actions != options.keys()) or (len(actions) > 1 and actions & {"--show", "--clear"}):
+            _cli_error("Run configure separately to show, clear or save settings.")
+    return command, options, operands
+
+
 def main() -> None:
+    global API_KEY, OPENROUTER_API_KEY, ESCRS_IOL_CALCULATOR_URL
     args = sys.argv[1:]
-
-    # Help
-    if not args or args[0] in ("-h", "--help", "help"):
+    if not args or args in (["-h"], ["--help"], ["help"]):
         print(_HELP)
-        sys.exit(0)
-
-    # Handle configure before global flag extraction (--key/--gemini-key mean "save" here, not "use")
-    if args[0] == "configure":
-        cmd_configure(args[1:])
         return
 
-    # Extract global flags: --key/--gemini-key/--escrs-url (override module-level vars)
-    global API_KEY, GEMINI_API_KEY, ESCRS_IOL_CALCULATOR_URL
-    filtered = []
-    i = 0
-    while i < len(args):
-        if args[i] == "--key" and i + 1 < len(args):
-            API_KEY = args[i + 1]
-            i += 2
-        elif args[i] == "--gemini-key" and i + 1 < len(args):
-            GEMINI_API_KEY = args[i + 1]
-            i += 2
-        elif args[i] == "--escrs-url" and i + 1 < len(args):
-            ESCRS_IOL_CALCULATOR_URL = args[i + 1]
-            i += 2
-        else:
-            filtered.append(args[i])
-            i += 1
-    args = filtered
+    command, options, operands = _parse_args(args)
+    if command == "configure":
+        cmd_configure(options)
+        return
 
-    if not args:
-        print("Usage: biomapi.py <configure|process|retrieve|export|usage|status> [args]", file=sys.stderr)
-        sys.exit(1)
-
-    command = args[0]
+    if os.environ.get("GEMINI_API_KEY") or _config.get("GEMINI_API_KEY"):
+        _cli_error(_GEMINI_MIGRATION)
+    API_KEY = options.get("--key", API_KEY)
+    OPENROUTER_API_KEY = options.get("--openrouter-key", OPENROUTER_API_KEY)
+    ESCRS_IOL_CALCULATOR_URL = options.get("--escrs-url", ESCRS_IOL_CALCULATOR_URL)
+    _validate_key(API_KEY)
+    _validate_key(OPENROUTER_API_KEY)
 
     if command == "process":
-        if len(args) < 2:
-            print("Usage: biomapi.py process <file_path> [<file_path2> ...] [--service-tier standard|slow] [--no-pin]", file=sys.stderr)
-            sys.exit(1)
-        rest = args[1:]
-        generate_pin = "--no-pin" not in rest
-        service_tier = "standard"
-        if "--service-tier" in rest:
-            idx = rest.index("--service-tier")
-            if idx + 1 >= len(rest):
-                print("Error: --service-tier requires standard or slow", file=sys.stderr)
-                sys.exit(1)
-            service_tier = rest[idx + 1].lower()
-            if service_tier not in {"standard", "slow"}:
-                print("Error: --service-tier must be standard or slow", file=sys.stderr)
-                sys.exit(1)
-            rest = rest[:idx] + rest[idx + 2:]
-        file_paths = [a for a in rest if a != "--no-pin"]
-        if not file_paths:
-            print("Error: no files specified", file=sys.stderr)
-            sys.exit(1)
-        cmd_process(file_paths, generate_pin, service_tier)
-
+        cmd_process(operands, "--no-pin" not in options)
     elif command == "retrieve":
-        if len(args) < 2:
-            print("Usage: biomapi.py retrieve <biompin_code_or_url>", file=sys.stderr)
-            sys.exit(1)
-        cmd_retrieve(args[1])
-
+        cmd_retrieve(operands[0])
     elif command == "export":
-        if len(args) < 2:
-            print("Usage: biomapi.py export <file.json> [<file2.json> ...] [--output <dir>]", file=sys.stderr)
-            sys.exit(1)
-        rest = args[1:]
-        output_dir = os.getcwd()
-        if "--output" in rest:
-            idx = rest.index("--output")
-            if idx + 1 >= len(rest):
-                print("Error: --output requires a directory argument", file=sys.stderr)
-                sys.exit(1)
-            output_dir = rest[idx + 1]
-            rest = rest[:idx] + rest[idx + 2:]
-        json_paths = [a for a in rest if not a.startswith("--")]
-        if not json_paths:
-            print("Error: no JSON files specified", file=sys.stderr)
-            sys.exit(1)
-        cmd_export(json_paths, output_dir)
-
+        cmd_export(operands, options.get("--output", os.getcwd()))
     elif command == "usage":
         cmd_usage()
-
     elif command == "status":
         cmd_status()
-
-    else:
-        print(f"Unknown command: {command}", file=sys.stderr)
-        print("Commands: configure, process, retrieve, export, usage, status", file=sys.stderr)
-        sys.exit(1)
 
 
 if __name__ == "__main__":

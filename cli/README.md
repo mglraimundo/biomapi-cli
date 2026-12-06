@@ -1,8 +1,8 @@
 # BiomAPI CLI
 
-Standalone Python client for [BiomAPI](https://biomapi.com) — zero dependencies, pure stdlib, runs anywhere Python 3.11+ is installed.
+Use this Python client for [BiomAPI](https://biomapi.com) from a terminal. It uses only the standard library. You need Python 3.11 or later.
 
-Processes optical biometry reports (PDF/images/JSON) via the BiomAPI cloud service and saves structured results as JSON files. PDF and image extraction also sends the report to Google Gemini. No AI assistant required.
+The client sends optical biometry reports (PDF, images, or JSON) to BiomAPI. It saves structured results as JSON files. PDF and image extraction also sends the report through OpenRouter to an eligible Gemini provider. No AI assistant required.
 
 ## Requirements
 
@@ -29,7 +29,7 @@ chmod +x biomapi.py
 
 ### Quick setup (recommended, all platforms)
 
-Keys are optional: public access includes 25 BiomAI credits per rolling 24 hours per IP, enough for 25 Standard PDF/image extractions. If you have an assigned BiomAPI quota or want to use your own Google quota, run this in your own terminal:
+Keys are optional: public PDF/image processing uses one BiomAI credit per extraction. The default allowance is 25 credits per IP in a rolling 24-hour window. Run `usage` for your current allowance. If you have an assigned BiomAPI quota or want to use your own OpenRouter credits, run this in your own terminal:
 
 ```
 python biomapi.py configure
@@ -41,7 +41,7 @@ Prefer interactive configuration or environment variables so secrets do not appe
 
 ```
 python biomapi.py configure --key biom_your_key_here
-python biomapi.py configure --gemini-key AIza_your_key_here
+python biomapi.py configure --openrouter-key sk-or-v1-your_key_here
 python biomapi.py configure --escrs-url https://iolcalculator.escrs.org
 ```
 
@@ -55,41 +55,45 @@ Remove keys:
 
 ```
 python biomapi.py configure --clear-key         # remove BIOMAPI_KEY
-python biomapi.py configure --clear-gemini-key  # remove GEMINI_API_KEY
+python biomapi.py configure --clear-openrouter-key  # remove OPENROUTER_API_KEY
 python biomapi.py configure --clear             # remove config file entirely
 ```
 
+Check `biomapi.py --help` before migrating. If it lists `--gemini-key` in place of `--openrouter-key`, update the client before sending a report with BYOK.
+
+The updated CLI stops before making a request if `GEMINI_API_KEY` is set in the environment or saved configuration, even when an OpenRouter key is also present. Unset the environment variable where you launch the CLI and run `configure --clear-gemini-key` to remove a saved copy. Then configure an OpenRouter key for BYOK, or leave BYOK unset to use managed processing.
+
 ### Access tiers
 
-| `BIOMAPI_KEY` | `GEMINI_API_KEY` | `process` limit | `retrieve` limit |
+| `BIOMAPI_KEY` | `OPENROUTER_API_KEY` | PDF/image allowance | `retrieve` limit |
 |---|---|---|---|
 | — | — | Public `biomai` quota | Public `retrieve` quota |
 | ✓ | — | Custom quota (per user) | Custom quota (per user) |
-| — | ✓ | `biomai_byok` bucket (your Gemini quota) | Public `retrieve` quota |
-| ✓ | ✓ | `biomai_byok` bucket (your Gemini quota) | Custom quota (per user) |
+| — | ✓ | `biomai_byok` bucket (your OpenRouter credits) | Public `retrieve` quota |
+| ✓ | ✓ | `biomai_byok` bucket (your OpenRouter credits) | Custom quota (per user) |
 
 ### Alternative: environment variables
 
-Keys and link targets can also be set via environment variables (or passed per-call with `--key`/`--gemini-key`/`--escrs-url` flags).
+Keys and link targets can also be set via environment variables (or passed per-call with `--key`/`--openrouter-key`/`--escrs-url` flags).
 
 **Linux / macOS** (bash/zsh — add to `~/.bashrc` or `~/.zshrc` to persist):
 ```bash
 export BIOMAPI_KEY=biom_your_key_here
-export GEMINI_API_KEY=AIza_your_key_here
+export OPENROUTER_API_KEY=sk-or-v1-your_key_here
 export ESCRS_IOL_CALCULATOR_URL=https://iolcalculator.escrs.org
 ```
 
 **Windows PowerShell** (add to `$PROFILE` to persist):
 ```powershell
 $env:BIOMAPI_KEY = "biom_your_key_here"
-$env:GEMINI_API_KEY = "AIza_your_key_here"
+$env:OPENROUTER_API_KEY = "sk-or-v1-your_key_here"
 $env:ESCRS_IOL_CALCULATOR_URL = "https://iolcalculator.escrs.org"
 ```
 
 **Windows CMD** (use `setx` for persistence across sessions):
 ```cmd
 setx BIOMAPI_KEY biom_your_key_here
-setx GEMINI_API_KEY AIza_your_key_here
+setx OPENROUTER_API_KEY sk-or-v1-your_key_here
 setx ESCRS_IOL_CALCULATOR_URL https://iolcalculator.escrs.org
 ```
 
@@ -111,7 +115,7 @@ Priority: CLI flags > environment variables > config file.
 ### `configure` — Set up API keys
 
 ```
-biomapi.py configure [--key <key>] [--gemini-key <key>] [--url <url>] [--escrs-url <url>] [--show] [--clear] [--clear-key] [--clear-gemini-key]
+biomapi.py configure [--key <key>] [--openrouter-key <key>] [--url <url>] [--escrs-url <url>] [--show] [--clear] [--clear-key] [--clear-openrouter-key] [--clear-gemini-key]
 ```
 
 Saves API keys to `~/.config/biomapi/config`. The command is available on Windows, macOS, and Linux, with platform-appropriate local file permissions.
@@ -119,7 +123,7 @@ Saves API keys to `~/.config/biomapi/config`. The command is available on Window
 ```bash
 python biomapi.py configure                           # interactive
 python biomapi.py configure --key biom_abc123         # set BIOMAPI_KEY
-python biomapi.py configure --gemini-key AIza_xxx     # set GEMINI_API_KEY
+python biomapi.py configure --openrouter-key sk-or-v1-xxx     # set OPENROUTER_API_KEY
 python biomapi.py configure --escrs-url https://iolcalculator.escrs.org
 python biomapi.py configure --show                    # view current config
 python biomapi.py configure --clear                   # remove config file
@@ -131,15 +135,16 @@ python biomapi.py configure --clear-key               # remove only BIOMAPI_KEY
 ### `process` — Extract biometry from a file
 
 ```
-biomapi.py process <file> [<file2> ...] [--service-tier standard|slow] [--no-pin] [--key <key>] [--gemini-key <key>] [--escrs-url <url>]
+biomapi.py process <file> [<file2> ...] [--no-pin] [--key <key>] [--openrouter-key <key>]
 ```
 
-- Accepts PDF, PNG, JPG, JPEG, and JSON; the server enforces its configured per-file upload limit
+- Accepts PDF, PNG, JPG, JPEG, and JSON. The server enforces its configured per-file upload limit
 - Multiple files use at most four concurrent workers; stdout remains in input order
+- Uncharged `429` responses with code `biomai_queue_full` keep files pending, share a `Retry-After` cooldown, and reduce PDF/image concurrency for the rest of the command. JSON files can continue during the cooldown. Each rejected file has up to five minutes to obtain admission after its first rejection
+- Progress and waiting messages go to stderr. Daily quota, provider, connection, and timeout failures are not automatically resubmitted
 - BiomPIN is generated **by default** — use `--no-pin` to skip
-- `--service-tier standard` costs 1 BiomAI credit per PDF/image; `slow` costs 0.5 and may take substantially longer
 
-**Results are always saved as JSON files** next to the source file, named `biomapi-{patient_id}-{device}.json`. If a filename already exists, the CLI adds `-2`, `-3`, and subsequent numeric suffixes instead of replacing it.
+**Results are always saved as JSON files** next to the source file, named `biomapi-{patient_id}-{device}.json`. If a filename already exists, the CLI adds `-2`, `-3`, and later numeric suffixes instead of replacing it.
 
 **Stdout** prints a compact summary line per file (useful for scripting):
 
@@ -156,17 +161,14 @@ python biomapi.py process patient_report.pdf
 # Multiple files, skip BiomPIN
 python biomapi.py process *.pdf --no-pin
 
-# Quota-efficient, higher-latency processing
-python biomapi.py process *.pdf --service-tier slow
-
 # With BiomAPI key (higher limits)
 BIOMAPI_KEY=biom_abc123 python biomapi.py process scan.pdf
 
 # Or via CLI flag
 python biomapi.py process scan.pdf --key biom_abc123
 
-# With your own Gemini key (BYOK — separate biomai_byok bucket, uses your Gemini quota)
-GEMINI_API_KEY=AIza_xxx python biomapi.py process scan.pdf
+# With your own OpenRouter key (BYOK — separate biomai_byok bucket, uses your OpenRouter credits)
+OPENROUTER_API_KEY=sk-or-v1-xxx python biomapi.py process scan.pdf
 ```
 
 **Sample saved JSON structure** (abbreviated):
@@ -200,7 +202,7 @@ GEMINI_API_KEY=AIza_xxx python biomapi.py process scan.pdf
   "metadata": {
     "extraction_method": "BiomAI",
     "extraction": {
-      "model": "gemini-3.7-flash",
+      "model": "google/gemini-3.8-flash",
       "processing_time_ms": 3821
     }
   },
@@ -223,7 +225,7 @@ GEMINI_API_KEY=AIza_xxx python biomapi.py process scan.pdf
 biomapi.py retrieve <biompin_code_or_url>
 ```
 
-Fetches previously extracted data using a BiomPIN sharing code. You can also pass a full BiomAPI or ESCRS URL containing `#biomctx=...`; when present, the CLI restores patient name/ID into the saved JSON and generated links. The fragment is reversible, not encrypted, so treat the complete URL as patient-identifying data. Plain BiomPIN retrieval may return empty patient identifiers because BiomPIN storage intentionally redacts them.
+Fetches previously extracted data using a BiomPIN sharing code. You can also pass a full BiomAPI or ESCRS URL containing `#biomctx=...`. When present, the CLI restores patient name/ID into the saved JSON and generated links. The fragment is decodable, not encrypted, so treat the complete URL as patient-identifying data. Plain BiomPIN retrieval may return empty patient identifiers because BiomPIN storage intentionally redacts them.
 
 ```bash
 python biomapi.py retrieve lunar-rocket-731904
@@ -318,7 +320,7 @@ python biomapi.py usage
 biomapi.py status
 ```
 
-Lightweight API status and deployment metadata:
+Basic API status and deployment metadata:
 
 ```bash
 python biomapi.py status
@@ -326,10 +328,10 @@ python biomapi.py status
 
 **Stdout:**
 ```json
-{"status": "ok", "db_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "gemini_llm": "gemini-3.7-flash", "environment": "production", "app_version": "0.9.8.1", "schema_version": "1.0.0"}
+{"status": "ok", "db_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890", "openrouter_model": "google/gemini-3.8-flash", "environment": "production", "app_version": "0.9.8.1", "schema_version": "1.0.0"}
 ```
 
-For active Gemini/database health checks, call `GET /api/v1/health`.
+For active OpenRouter/database health checks, call `GET /api/v1/health`.
 
 ---
 
@@ -382,7 +384,9 @@ if ($LASTEXITCODE -ne 0) { Write-Host "One or more files failed" }
 
 ## Error Handling
 
-Errors are returned as JSON to stdout (not stderr), with `"error": true`:
+Invalid command-line options and retired credentials stop the entire command before upload. The CLI writes the diagnostic to stderr. Once processing begins, file and API errors are returned as JSON on stdout with `"error": true`.
+
+Processing errors identify the source `file`. API errors also retain `code`, `request_id`, and the `retry_after` header value when available. A queue rejection that still cannot obtain admission after five minutes is returned as a final error; that file has not been processed or charged.
 
 ```json
 {"error": true, "status": 429, "detail": "Rate limit exceeded. Try again later or set BIOMAPI_KEY for higher limits."}
@@ -394,10 +398,11 @@ Errors are returned as JSON to stdout (not stderr), with `"error": true`:
 
 | Status | Cause | Fix |
 |--------|-------|-----|
-| 429 | Rate limit exceeded | Wait 24h or use `BIOMAPI_KEY` |
+| 429, `biomai_queue_full` | Processing capacity is busy; no credit charged | CLI waits automatically for up to five minutes per rejected file; try later if it stops waiting |
+| 429, other codes | Daily quota or provider limit | Check `usage` and the error details; the CLI does not resubmit |
 | 400 | Invalid file format | Ensure file is PDF/PNG/JPG/JPEG/JSON |
 | 413 | File too large | Use the maximum reported by the server |
-| 503 | API temporarily overloaded | Retry after a short wait |
+| 503 | API temporarily unavailable | Check the error details before manually retrying; processing may already have started |
 | Connection failed | Cannot reach biomapi.com | Check internet access / firewall |
 
 ---
@@ -427,7 +432,7 @@ BiomAPI supports a round-trip workflow:
 
 1. Process a PDF → JSON saved to disk
 2. Open the JSON, manually correct any field
-3. Re-upload the edited JSON via `process` — BiomJSON engine validates it and preserves original metadata
+3. Re-upload the edited JSON via `process` — BiomJSON engine validates it and keeps original metadata
 
 ```bash
 # Re-upload an edited JSON (treated as direct/BiomDIRECT extraction)

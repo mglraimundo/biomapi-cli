@@ -111,7 +111,7 @@ Posterior keratometry is measured per eye and uses the same structural pattern a
 | `app_version` | BiomAPI server version |
 | `extraction.method` | `BiomAI` (LLM extraction) or `BiomDIRECT` (direct/edited) |
 | `extraction.timestamp` | ISO timestamp of when extraction occurred |
-| `extraction.byok` | Whether the request used a user-supplied Gemini key (BiomAI only) |
+| `extraction.byok` | Whether the request used a user-supplied OpenRouter key (BiomAI only) |
 | `extraction.llm` | Model used for extraction (BiomAI only) |
 | `extraction.input_schema_version` | Input schema version on JSON round-trips or direct/manual data |
 | `extraction.source_app` | Client-declared source application for BiomDIRECT data |

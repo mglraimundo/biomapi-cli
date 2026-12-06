@@ -7,7 +7,7 @@ description: Process optical biometry reports (PDF/images/JSON), retrieve BiomPI
 
 Extract structured biometry data from optical biometry device reports (PDF/images/JSON) using the BiomAPI service at `https://biomapi.com`.
 
-Introduce the skill as **BiomAPI**. The installation ID is `biomapi-cli`; the bundled CLI is an implementation detail. Start with the requested workflow, not key setup: public BiomAI access includes 25 credits per rolling 24 hours per IP (one credit per Standard PDF/image extraction). Check `usage` for the caller's actual allowance when needed. Keys are optional advanced configuration.
+Introduce the skill as **BiomAPI**. The installation ID is `biomapi-cli`; the bundled CLI is an implementation detail. Start with the requested workflow. Each PDF/image extraction uses one BiomAI credit. Check `usage` for the caller's actual allowance. Keys are optional advanced configuration.
 
 ## Data Reference
 
@@ -30,7 +30,7 @@ python3 <biomapi-script> <command> [args]
 ## Privacy and Safety
 
 - Pass source file paths directly to the script. Do not read the PDF, image, or JSON into the host assistant's context.
-- The host assistant does not inspect the source file, but the script uploads it to BiomAPI. BiomAPI and, for PDF/image extraction, Google Gemini process the report.
+- The host assistant does not inspect the source file, but the script uploads it to BiomAPI. BiomAPI and, for PDF/image extraction, OpenRouter and an eligible Gemini provider process the report.
 - BiomAPI is not a medical device. Do not diagnose, recommend treatment, calculate clinical decisions, or interpret measurements unless the user separately requests general information. Tell users to verify extracted values against the original report.
 - The `#biomctx=...` URL fragment is reversible, not encrypted. It can contain the patient acronym and patient ID. It is not sent in a normal HTTP request, but anyone receiving the complete URL can decode it; handle that URL as patient-identifying data.
 - Never ask users to paste API keys into the conversation. Direct them to configure keys locally or use environment variables.
@@ -42,25 +42,25 @@ python3 <biomapi-script> <command> [args]
 | `BIOMAPI_URL` | No | `https://biomapi.com` | API base URL |
 | `ESCRS_IOL_CALCULATOR_URL` | No | `https://iolcalculator.escrs.org` | ESCRS calculator base URL for generated links |
 | `BIOMAPI_KEY` | No | *(none)* | API key for higher rate limits |
-| `GEMINI_API_KEY` | No | *(none)* | Your own Gemini API key (BYOK — uses the separate `biomai_byok` bucket) |
+| `OPENROUTER_API_KEY` | No | *(none)* | Your own OpenRouter API key (BYOK — uses the separate `biomai_byok` bucket) |
 
-Public access without a key uses the deployment-configured per-IP quotas. Standard PDF/image processing costs 1 credit and Slow costs 0.5. Use the `usage` command for the limits that apply to the caller.
+Public access without a key uses the deployment-configured per-IP quotas. Every PDF/image extraction costs one whole credit. Use the `usage` command for the limits that apply to the caller.
 
 **Access tiers:**
 
-| `BIOMAPI_KEY` | `GEMINI_API_KEY` | `process` limit | `retrieve` limit |
+| `BIOMAPI_KEY` | `OPENROUTER_API_KEY` | PDF/image allowance | `retrieve` limit |
 |---|---|---|---|
 | — | — | Public `biomai` quota | Public `retrieve` quota |
 | ✓ | — | Custom quota (per user) | Custom quota (per user) |
-| — | ✓ | `biomai_byok` bucket (your Gemini quota) | Public `retrieve` quota |
-| ✓ | ✓ | `biomai_byok` bucket (your Gemini quota) | Custom quota (per user) |
+| — | ✓ | `biomai_byok` bucket (your OpenRouter credits) | Public `retrieve` quota |
+| ✓ | ✓ | `biomai_byok` bucket (your OpenRouter credits) | Custom quota (per user) |
 
 ### Advanced: optional key setup
 
 Do not prompt for keys during ordinary use. If the user asks for setup, first run `configure --show`. This reports whether keys are configured and their source without printing any part of a key. Do not read the config file or print environment variables. For a 429, check `usage` and explain when credits return; discuss keys only as an optional alternative when relevant to the limit.
 
 1. **BIOMAPI_KEY** — for higher daily limits: obtained from the BiomAPI operator.
-2. **GEMINI_API_KEY** — for BYOK processing in the separate `biomai_byok` bucket using the user's own Gemini API key from [aistudio.google.com](https://aistudio.google.com).
+2. **OPENROUTER_API_KEY** — for BYOK processing in the separate `biomai_byok` bucket using the user's own OpenRouter API key from [OpenRouter settings](https://openrouter.ai/settings/keys).
 
 Resolve the installed script and an available Python 3.11+ interpreter, then give the user one copyable `configure` command with the real absolute paths, correctly quoted for their terminal. Never leave `<biomapi-script>` or a guessed plugin cache path in user-facing instructions. The user runs this command in their own terminal, where key entry is hidden. Do not start an interactive key prompt in an agent tool session, ask for a key in chat, or populate a command with a secret supplied in chat.
 
@@ -68,7 +68,9 @@ Enter keeps an existing key or skips an optional key. Settings in `~/.config/bio
 
 After the user completes setup, run `configure --show`. Run `usage` too if they ask to verify service access or limits; do not upload a report just to test setup. Environment variables override saved settings, and the configuration check identifies that source. Saving a key does not validate it with the service.
 
-Keys can also be provided through environment variables. Command-line `--key` and `--gemini-key` flags remain available for controlled automation, but can be exposed through shell history or process listings.
+The CLI stops before making a request if `GEMINI_API_KEY` is set in the environment or saved configuration, even when an OpenRouter key is also present. Unset the environment variable where you launch the CLI and run `configure --clear-gemini-key` to remove a saved copy. Then configure an OpenRouter key for BYOK, or leave BYOK unset to use managed processing.
+
+Keys can also be provided through environment variables. Command-line `--key` and `--openrouter-key` flags remain available for controlled automation, but can be exposed through shell history or process listings.
 
 ### Updating BiomAPI
 
@@ -102,12 +104,10 @@ Multiple files in one call (processed concurrently inside the script):
 
 ```bash
 python3 <biomapi-script> process file1.pdf file2.pdf file3.pdf
-python3 <biomapi-script> process file1.pdf file2.pdf --service-tier slow
 ```
 
 - Accepts: `.pdf`, `.png`, `.jpg`, `.jpeg`, `.json`; the server enforces its configured per-file upload limit
 - BiomPIN is generated **by default** — use `--no-pin` only if the user explicitly asks not to share
-- `--service-tier standard|slow` applies to PDF/images. Standard costs 1 BiomAI credit; Slow costs 0.5 and may take substantially longer. Use Standard unless the user requests Slow or prioritizes quota efficiency over latency.
 
 ### Retrieve via BiomPIN
 
@@ -247,7 +247,7 @@ When the user asks for an **ESCRS IOL calculation** (or similar phrasing like "c
 ## Error Handling
 
 The script outputs JSON with `"error": true` on failure. Keep error messages brief:
-- **429**: Use `usage` to inspect the applicable quota and explain when credits return. Mention Slow if a half credit is available; keys are an optional advanced alternative when relevant.
+- **429**: The CLI automatically handles `biomai_queue_full` (uncharged admission) with a shared cooldown and reduced concurrency, allowing up to five minutes per rejected file. If it stops waiting, explain that the file was not processed or charged and suggest trying later; do not start another automatic retry loop. For other 429 errors, use `usage` to inspect the applicable quota and distinguish daily quotas from charged provider failures. Never resubmit ambiguous failures automatically.
 - **Connection failed**: Service may be temporarily unavailable.
 - **Unsupported file type**: Only `.pdf`, `.png`, `.jpg`, `.jpeg`, `.json` supported.
 - **File too large**: The server response reports the deployment's configured maximum.

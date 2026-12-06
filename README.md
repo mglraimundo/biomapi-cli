@@ -2,9 +2,9 @@
 
 ![BiomAPI](skills/biomapi/assets/icon.png)
 
-Extract optical biometry reports, retrieve BiomPINs, and export spreadsheets from Codex or Claude Code. The plugin bundles a zero-dependency Python client, which also runs as a standalone CLI.
+Extract optical biometry reports, retrieve BiomPINs, and export spreadsheets from Codex or Claude Code. The plugin bundles a Dependency-free Python client, which also runs as a standalone CLI.
 
-**No API key needed:** public access includes 25 BiomAI credits per rolling 24 hours per IP, enough for 25 Standard PDF/image extractions. See [credits and limits](https://biomapi.com/docs/api/rate-limits/).
+**No API key needed:** public PDF/image processing uses one BiomAI credit per extraction. The default allowance is 25 credits per IP in a rolling 24-hour window. Run `usage` for your current allowance. See [credits and limits](https://biomapi.com/docs/api/rate-limits/).
 
 ## Install the plugin
 
@@ -50,13 +50,13 @@ See the [AI skill guide](https://biomapi.com/docs/guides/ai-skill/) for more pro
 
 ## Updates
 
-Ask “Update the BiomAPI plugin to the latest version,” or follow the [manual update instructions](https://biomapi.com/docs/guides/ai-skill/#update-biomapi). Start a new Codex task or restart Claude Code afterward. Updates include the bundled client and preserve saved keys. Claude Code also offers marketplace auto-updates; BiomAPI itself does not silently update during extraction.
+Ask “Update the BiomAPI plugin to the latest version,” or follow the [manual update instructions](https://biomapi.com/docs/guides/ai-skill/#update-biomapi). Start a new Codex task or restart Claude Code afterward. Updates include the bundled client and keep saved keys. Claude Code also offers marketplace auto-updates; BiomAPI itself does not silently update during extraction.
 
 ## Advanced: optional keys
 
-You can skip key setup and use the public allowance. If you have an assigned quota, ask “Help me set up my BiomAPI key.” To use your own Google quota, ask “Help me use my own Gemini key with BiomAPI.”
+You can skip key setup and use the public allowance. If you have an assigned quota, ask “Help me set up my BiomAPI key.” To use your own OpenRouter credits, ask “Help me use my own OpenRouter key with BiomAPI.”
 
-The assistant checks existing settings and gives you the installed client's setup command to run in your own terminal. Key entry is hidden; keep keys out of the conversation. Settings are shared across Codex, Claude Code, and the standalone CLI under the same user account on the same machine. See [optional key setup](https://biomapi.com/docs/guides/ai-skill/#advanced-optional-api-keys).
+The assistant checks existing settings and gives you the installed client's setup command to run in your own terminal. Key entry is hidden. Keep keys out of the conversation. Settings are shared across Codex, Claude Code, and the standalone CLI under the same user account on the same machine. See [optional key setup](https://biomapi.com/docs/guides/ai-skill/#advanced-optional-api-keys).
 
 ## Standalone CLI
 
@@ -70,9 +70,9 @@ See the [CLI reference](cli/README.md) for all commands and configuration option
 
 ## Data handling
 
-The client uploads reports to BiomAPI. PDF and image extraction also sends the source to Google Gemini. The assistant can pass a local path without reading the original report into its own context; the host's attachment handling is separate.
+The client uploads reports to BiomAPI. PDF and image extraction also sends the source through OpenRouter to an eligible Gemini provider. The assistant can pass a local path without reading the original report into its own context. The host's attachment handling is separate.
 
-Sharing is enabled by default. Returned URLs may contain a reversible `#biomctx=...` fragment with patient context; treat the full URL as patient-identifying data. Verify extracted measurements against the source. See the [Privacy Policy](https://biomapi.com/docs/privacy/).
+Sharing is enabled by default. Returned URLs may contain a decodable `#biomctx=...` fragment with patient context; treat the full URL as patient-identifying data. Verify extracted measurements against the source. See the [Privacy Policy](https://biomapi.com/docs/privacy/).
 
 ## License
 
